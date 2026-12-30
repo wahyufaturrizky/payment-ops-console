@@ -1,0 +1,229 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Rail {
+  INSTANT
+  BATCH
+  RTGS
+}
+
+enum PaymentStatus {
+  INITIATED
+  SENT
+  ACCEPTED
+  REJECTED
+  UNKNOWN
+  REVERSED
+}
+
+enum ProxyType {
+  MOBILE
+  NATIONAL_ID
+  PASSPORT
+  BUSINESS_REG
+}
+
+enum LedgerDirection {
+  DEBIT
+  CREDIT
+}
+
+enum BreakType {
+  MISSING_IN_SETTLEMENT
+  MISSING_IN_LEDGER
+  AMOUNT_MISMATCH
+  STATUS_MISMATCH
+  DUPLICATE
+}
+
+enum BreakStatus {
+  OPEN
+  PENDING_APPROVAL
+  RESOLVED
+}
+
+enum AtmStatus {
+  APPROVED
+  DECLINED
+  REVERSED
+  SUSPECT
+}
+
+model Account {
+  id        String   @id @default(cuid())
+  accountNo String   @unique
+  name      String
+  type      String   @default("CASA") // CASA | GL
+  currency  String   @default("USD")
+  balance   Decimal  @db.Decimal(18, 2)
+  createdAt DateTime @default(now())
+
+  ledger LedgerEntry[]
+}
+
+/// Proxy ID registry (simulated proxy addressing)
+model Proxy {
+  id        String    @id @default(cuid())
+  type      ProxyType
+  value     String
+  bankCode  String
+  bankName  String
+  accountNo String
+  name      String
+
+  @@unique([type, value])
+}
+
+model Payment {
+  id              String        @id @default(cuid())
+  idempotencyKey  String        @unique
+  requestHash     String
+  endToEndId      String        @unique
+  rail            Rail
+  status          PaymentStatus @default(INITIATED)
+  debitAccountNo  String
+  creditorName    String
+  creditorAccount String
+  creditorBank    String
+  proxyType       ProxyType?
+  proxyValue      String?
+  amount          Decimal       @db.Decimal(18, 2)
+  currency        String        @default("USD")
+  reference       String?
+  scenario        String        @default("AUTO")
+  reasonCode      String?
+  reasonText      String?
+  createdBy       String        @default("ops.demo")
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  sentAt          DateTime?
+  completedAt     DateTime?
+
+  events PaymentEvent[]
+  ledger LedgerEntry[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+/// Audit trail: every state transition, who/when/why, with the ISO 20022 message it relates to
+model PaymentEvent {
+  id         String         @id @default(cuid())
+  paymentId  String
+  payment    Payment        @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  fromStatus PaymentStatus?
+  toStatus   PaymentStatus
+  message    String? // pacs.008, pacs.002, pacs.028 ...
+  detail     String
+  actor      String         @default("system")
+  createdAt  DateTime       @default(now())
+
+  @@index([paymentId, createdAt])
+}
+
+model LedgerEntry {
+  id        String          @id @default(cuid())
+  accountNo String
+  account   Account         @relation(fields: [accountNo], references: [accountNo])
+  paymentId String?
+  payment   Payment?        @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  atmTxnId  String?
+  direction LedgerDirection
+  amount    Decimal         @db.Decimal(18, 2)
+  narrative String
+  createdAt DateTime        @default(now())
+
+  @@index([paymentId])
+  @@index([accountNo, createdAt])
+}
+
+/// What the (simulated) scheme operator actually did. Our hub can't see this directly,
+/// only through pacs.002 responses, pacs.028 status enquiries and the settlement report.
+model SchemeRecord {
+  id         String   @id @default(cuid())
+  endToEndId String   @unique
+  amount     Decimal  @db.Decimal(18, 2)
+  status     String // ACSC | RJCT
+  reasonCode String?
+  createdAt  DateTime @default(now())
+}
+
+model SettlementRecord {
+  id           String   @id @default(cuid())
+  businessDate String // YYYY-MM-DD
+  txnRef       String
+  amount       Decimal  @db.Decimal(18, 2)
+  status       String
+  source       String   @default("SCHEME-SIM")
+  createdAt    DateTime @default(now())
+
+  @@index([businessDate, txnRef])
+}
+
+model ReconRun {
+  id            String        @id @default(cuid())
+  businessDate  String
+  ledgerCount   Int
+  settleCount   Int
+  matchedCount  Int
+  breakCount    Int
+  injectedBreak Boolean       @default(false)
+  createdAt     DateTime      @default(now())
+  breaks        ReconBreak[]
+}
+
+model ReconBreak {
+  id          String      @id @default(cuid())
+  runId       String
+  run         ReconRun    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  txnRef      String
+  breakType   BreakType
+  ourAmount   Decimal?    @db.Decimal(18, 2)
+  theirAmount Decimal?    @db.Decimal(18, 2)
+  ourStatus   String?
+  theirStatus String?
+  status      BreakStatus @default(OPEN)
+  action      String?
+  notes       String?
+  proposedBy  String?
+  approvedBy  String?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  @@index([status])
+}
+
+model AtmTransaction {
+  id             String       @id @default(cuid())
+  stan           String
+  rrn            String       @unique
+  terminalId     String
+  panMasked      String
+  accountNo      String
+  processingCode String
+  amount         Decimal      @db.Decimal(18, 2)
+  responseCode   String
+  authCode       String?
+  status         AtmStatus
+  scenario       String
+  ejournal       String // electronic journal outcome: CASH_TAKEN | CASH_RETRACTED | NOT_DISPENSED | NONE
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  messages       AtmMessage[]
+}
+
+model AtmMessage {
+  id        String         @id @default(cuid())
+  atmTxnId  String
+  atmTxn    AtmTransaction @relation(fields: [atmTxnId], references: [id], onDelete: Cascade)
+  mti       String
+  direction String // ACQ->SW, SW->ISS, ISS->SW, SW->ACQ
+  fields    Json
+  createdAt DateTime       @default(now())
+}
